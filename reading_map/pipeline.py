@@ -16,7 +16,6 @@ from .embed import (
     prepare_reading_log,
     similar_pair_positions,
 )
-from .name_clusters import MODEL
 
 logger = logging.getLogger(__name__)
 
@@ -32,7 +31,7 @@ class MapOptions:
     # False なら生成AIを呼ばず、頻出語からクラスタ名を作る
     ai_names: bool = True
     # 命名に使うモデル
-    model: str = MODEL
+    model: str | None = None
     # 生成AIに指示する見出しの長さの上限（文字数。1以上・40以下）。
     # None なら「8〜20文字程度」と指示する
     max_title_chars: int | None = None
@@ -46,6 +45,13 @@ class MapOptions:
     representatives_per_cluster: int = 8
     kmeans_random_state: int = 0
     tsne_random_state: int = 42
+    provider: Literal["claude", "openai"] = "claude"
+    base_url: str | None = None
+
+    def __post_init__(self):
+        name_clusters.check_provider(self.provider, self.base_url)
+        if self.model is None:
+            self.model = name_clusters.DEFAULT_MODELS[self.provider]
 
 
 @dataclass
@@ -235,6 +241,7 @@ def build_reading_map(
             work, representatives, top_words,
             model=options.model, max_title_chars=options.max_title_chars,
             timeout=options.timeout, max_retries=options.max_retries,
+            provider=options.provider, base_url=options.base_url,
         )
         naming = "ai" if naming_fallback_reason is None else "top_words"
     else:

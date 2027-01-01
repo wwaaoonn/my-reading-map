@@ -248,3 +248,19 @@ class TestEscapeCsvFormulas:
         df = pd.DataFrame({"名": ["=1"]})
         escape_csv_formulas(df)
         assert df["名"].tolist() == ["=1"]
+
+
+def test_openai_args(monkeypatch):
+    url = "http://localhost:1234/v1"
+    monkeypatch.setattr(sys, "argv", [
+        "main.py", "books.csv", "--provider", "openai", "--base-url", url, "--model", "demo",
+    ])
+    args = main_mod.parse_args()
+    assert (args.provider, args.base_url, args.model) == ("openai", url, "demo")
+
+
+def test_rejects_base_url_for_default_provider(monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["main.py", "books.csv", "--base-url", "https://example.test"])
+    with pytest.raises(SystemExit) as error:
+        main_mod.parse_args()
+    assert error.value.code == 2

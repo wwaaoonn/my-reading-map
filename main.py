@@ -20,7 +20,7 @@ import pandas as pd
 from reading_map import cluster as cluster_mod
 from reading_map import visualize as viz
 from reading_map.embed import load_or_build_embeddings, load_reading_log
-from reading_map.name_clusters import MODEL, load_env
+from reading_map.name_clusters import DEFAULT_MODELS, check_provider, load_env
 from reading_map.pipeline import MapOptions, build_reading_map, check_reading_log
 
 logger = logging.getLogger("reading_map.cli")
@@ -134,7 +134,9 @@ def parse_args():
         "--no-ai-names", action="store_true",
         help="生成AIによる命名をせず、頻出語からクラスタ名を作る",
     )
-    parser.add_argument("--model", default=MODEL, help=f"命名に使うモデル（既定: {MODEL}）")
+    parser.add_argument("--provider", choices=DEFAULT_MODELS, default="claude", help="命名のAPI")
+    parser.add_argument("--model", help="命名に使うモデル（省略時はAPIごとの既定値）")
+    parser.add_argument("--base-url", help="OpenAI互換の接続先（--provider openai 専用）")
     parser.add_argument(
         "--perplexity", type=int, default=None,
         help="t-SNEのperplexity。省略すると冊数から決める",
@@ -148,7 +150,12 @@ def parse_args():
         "--json", action="store_true",
         help="MapResult をJSONで標準出力に出す。PNG・CSVは書き出さない",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    try:
+        check_provider(args.provider, args.base_url)
+    except ValueError as error:
+        parser.error(str(error))
+    return args
 
 
 def log_clusters(result):
@@ -207,7 +214,8 @@ def main():
     if not args.no_ai_names:
         load_env(ENV_FILE)
     options = MapOptions(
-        k=args.k, perplexity=args.perplexity, ai_names=not args.no_ai_names, model=args.model
+        k=args.k, perplexity=args.perplexity, ai_names=not args.no_ai_names, model=args.model,
+        provider=args.provider, base_url=args.base_url,
     )
     try:
         result = build_reading_map(df, embeddings, options)

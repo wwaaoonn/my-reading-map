@@ -482,3 +482,89 @@ class TestGenerateClusterNamesSuccess:
             generate_cluster_names(df, representatives, top_words, **options)
         assert fake_client.client_options == []
         assert fake_client.calls == []
+
+
+class TestOpenAINaming:
+    def test_optional_sdk_missing(self, monkeypatch, df, representatives, top_words):
+        import sys
+
+        monkeypatch.setitem(sys.modules, "openai", None)
+        monkeypatch.setenv("OPENAI_API_KEY", "local-test")
+        names, reason = generate_cluster_names(df, representatives, top_words, provider="openai")
+        assert names == fallback_names(top_words)
+        assert "openai" in reason
+
+    def test_custom_endpoint_never_uses_official_key(
+        self, monkeypatch, df, representatives, top_words,
+    ):
+        monkeypatch.setenv("OPENAI_API_KEY", "official-test")
+        monkeypatch.delenv("OPENAI_COMPATIBLE_API_KEY", raising=False)
+        names, reason = generate_cluster_names(
+            df, representatives, top_words, provider="openai", base_url="https://example.test/v1",
+        )
+        assert names == fallback_names(top_words)
+        assert "OPENAI_COMPATIBLE_API_KEY" in reason
+
+    def test_openai(self, monkeypatch, df, representatives, top_words):
+        import json
+
+        openai = pytest.importorskip("openai")
+        calls = []
+
+        def respond(request):
+            calls.append(request)
+            return httpx2.Response(200, json={
+                "id": "local", "model": "test-model", "created": 0, "object": "chat.completion",
+                "choices": [{"index": 0, "finish_reason": "stop", "message": {
+                    "role": "assistant",
+                    "content": json.dumps({"titles": [{"cluster_id": 0, "title": "動物"}]}),
+                }}],
+            })
+
+        monkeypatch.setenv("OPENAI_COMPATIBLE_API_KEY", "local-test")
+        monkeypatch.setenv("OPENAI_ORG_ID", "official-org")
+        monkeypatch.setenv("OPENAI_PROJECT_ID", "official-project")
+        monkeypatch.setattr(
+            openai, "DefaultHttpxClient",
+            lambda **kw: httpx2.Client(transport=httpx2.MockTransport(respond), **kw),
+        )
+        names, reason = generate_cluster_names(
+            df, representatives, top_words, provider="openai", model="test-model",
+            base_url="https://example.test/custom/v1/", timeout=5, max_retries=0,
+        )
+        assert reason is None
+        assert names == {0: "動物", 1: fallback_names(top_words)[1]}
+        [request] = calls
+        assert str(request.url) == "https://example.test/custom/v1/chat/completions"
+        assert "openai-organization" not in request.headers
+        assert "openai-project" not in request.headers
+        payload = json.loads(request.content)
+        assert payload["model"] == "test-model"
+        assert payload["response_format"]["type"] == "json_schema"
+
+    @pytest.mark.parametrize("failure", ["refusal", "offline", "malformed", "empty"])
+    def test_unavailable(self, failure, monkeypatch, df, representatives, top_words):
+        openai = pytest.importorskip("openai")
+
+        def respond(request):
+            if failure == "empty":
+                return httpx2.Response(200, json={})
+            if failure == "offline":
+                raise httpx2.ConnectError("offline", request=request)
+            message = {"refusal": "no"} if failure == "refusal" else {"content": "not JSON"}
+            return httpx2.Response(200, json={
+                "id": "local", "model": "test-model", "created": 0, "object": "chat.completion",
+                "choices": [{"index": 0, "finish_reason": "stop",
+                             "message": {"role": "assistant", **message}}],
+            })
+
+        monkeypatch.setenv("OPENAI_API_KEY", "local-test")
+        monkeypatch.setattr(
+            openai, "DefaultHttpxClient",
+            lambda **kw: httpx2.Client(transport=httpx2.MockTransport(respond), **kw),
+        )
+        names, reason = generate_cluster_names(
+            df, representatives, top_words, provider="openai", max_retries=0,
+        )
+        assert names == fallback_names(top_words)
+        assert reason

@@ -1,11 +1,13 @@
-"""クラスタの名前を生成AI（Claude API）で付ける。
+"""クラスタの名前を生成AI（Claude APIまたはOpenAI API）で付ける。
 
-クラスタに入った本の説明文をClaudeに渡して短い見出しを作らせる。
+クラスタに入った本の説明文を指定したAPIに渡して短い見出しを作らせる。
 APIキーが無い場合や接続できない場合は、頻出語をつないだ名前にフォールバックする。
 """
 
 import logging
+import os
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel
 
@@ -15,6 +17,7 @@ logger = logging.getLogger(__name__)
 ENV_FILE = Path(__file__).resolve().parent.parent / ".env"
 
 MODEL = "claude-opus-5"
+DEFAULT_MODELS = {"claude": MODEL, "openai": "gpt-5.4-mini"}
 # 既定の接続先。違っていれば ANTHROPIC_BASE_URL が効いている
 DEFAULT_BASE_URL = "https://api.anthropic.com"
 # 1クラスタあたりClaudeに見せる本の数（クラスタ中心に近い順）
@@ -146,20 +149,143 @@ def build_prompt(df, representatives, top_words):
     )
 
 
-def _fall_back(fallback, reason, *messages):
-    """頻出語の名前と切り替えた理由を返す。messages は warning でログに出す。"""
-    for message in messages:
-        logger.warning(message)
-    return fallback, reason
+class NamingUnavailable(Exception):
+    """命名できなかった理由と、ログ用の補足を保持する。"""
+
+
+def check_provider(provider, base_url):
+    if provider not in DEFAULT_MODELS:
+        raise ValueError("provider は claude または openai を指定してください")
+    if base_url is None:
+        return
+    if provider != "openai":
+        raise ValueError("--base-url は --provider openai 専用です")
+    url = urlsplit(base_url)
+    local = url.hostname in {"localhost", "127.0.0.1", "::1"}
+    if (not url.hostname or url.username is not None or url.query or url.fragment
+            or url.port == 0 or any(c.isspace() for c in base_url)
+            or not (url.scheme == "https" or (url.scheme == "http" and local))):
+        raise ValueError("認証情報・クエリなしの HTTPS URL を指定（ローカルは HTTP 可）")
+
+
+def _call_openai(system, prompt, model, client_options, base_url):
+    # 互換サーバーには公式用のキーを渡さない。
+    variable = "OPENAI_COMPATIBLE_API_KEY" if base_url else "OPENAI_API_KEY"
+    key = os.getenv(variable)
+    if not key:
+        raise NamingUnavailable(f"{variable} が見つからない")
+    try:
+        import openai
+    except ImportError as error:
+        raise NamingUnavailable("openai パッケージが無い") from error
+
+    try:
+        with openai.OpenAI(
+            api_key=key, base_url=base_url or "https://api.openai.com/v1",
+            _strict_response_validation=True,
+            http_client=openai.DefaultHttpxClient(follow_redirects=False), **client_options,
+        ) as client:
+            if base_url:
+                client.organization = client.project = None
+            response = client.chat.completions.parse(
+                model=model,
+                messages=[
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": prompt},
+                ],
+                response_format=ClusterTitles,
+            )
+    except openai.AuthenticationError as error:
+        raise NamingUnavailable("APIキーが拒否された") from error
+    except openai.RateLimitError as error:
+        raise NamingUnavailable("APIのレート制限に達した") from error
+    except openai.APITimeoutError as error:
+        raise NamingUnavailable("APIへの接続がタイムアウトした") from error
+    except openai.APIConnectionError as error:
+        raise NamingUnavailable("APIに接続できない") from error
+    except openai.APIStatusError as error:
+        raise NamingUnavailable(f"APIがエラーを返した（{error.status_code}）") from error
+    except (openai.OpenAIError, ValueError) as error:
+        raise NamingUnavailable("クラスタ名を取得できない") from error
+
+    message = response.choices[0].message if response.choices else None
+    if message and message.refusal:
+        raise NamingUnavailable("APIが応答を拒否した")
+    if not message or not message.parsed:
+        raise NamingUnavailable("クラスタ名を取得できない")
+    return message.parsed
+
+
+def _call_claude(system, prompt, model, client_options):
+    try:
+        import anthropic
+    except ImportError as error:
+        raise NamingUnavailable("anthropic パッケージが無い") from error
+
+    client = anthropic.Anthropic(**client_options)
+
+    try:
+        response = client.messages.parse(
+            model=model,
+            max_tokens=16000,
+            system=system,
+            messages=[{"role": "user", "content": prompt}],
+            output_format=ClusterTitles,
+        )
+    except anthropic.AuthenticationError as error:
+        raise NamingUnavailable("APIキーが拒否された") from error
+    except TypeError as error:
+        # 認証情報が1つも見つからないとき、SDKは AuthenticationError ではなく
+        # TypeError を投げる。それ以外の TypeError は投げ直す
+        if "authentication" not in str(error).lower():
+            raise
+        raise NamingUnavailable(
+            "APIキーが見つからない",
+            "APIキーが見つからないので、頻出語からクラスタ名を作ります"
+            "（.env か環境変数 ANTHROPIC_API_KEY を設定すると生成AIが命名します）",
+        ) from error
+    except anthropic.RateLimitError as error:
+        raise NamingUnavailable("APIのレート制限に達した") from error
+    except anthropic.APIStatusError as error:
+        raise NamingUnavailable(
+            f"APIがエラーを返した（{error.status_code}）",
+            f"APIがエラーを返したので、頻出語からクラスタ名を作ります（{error.status_code}）",
+            f"  {error.message}",
+        ) from error
+    except anthropic.APITimeoutError as error:
+        raise NamingUnavailable(
+            "APIへの接続がタイムアウトした",
+            "APIへの接続がタイムアウトしたので、頻出語からクラスタ名を作ります",
+            f"  接続先: {client.base_url}",
+        ) from error
+    except anthropic.APIConnectionError as error:
+        # 原因（DNS・TLS・接続拒否など）と接続先を出す
+        messages = [
+            "APIに接続できないので、頻出語からクラスタ名を作ります",
+            f"  接続先: {client.base_url}",
+            f"  原因: {error.__cause__ or error}",
+        ]
+        if str(client.base_url).rstrip("/") != DEFAULT_BASE_URL:
+            messages.append(
+                f"  接続先が {DEFAULT_BASE_URL} ではありません。"
+                "環境変数 ANTHROPIC_BASE_URL を確認してください"
+            )
+        raise NamingUnavailable("APIに接続できない", *messages) from error
+
+    if response.stop_reason == "refusal":
+        raise NamingUnavailable("APIが応答を拒否した")
+    if response.parsed_output is None:
+        raise NamingUnavailable("クラスタ名を取得できない")
+    return response.parsed_output
 
 
 def generate_cluster_names(
-    df, representatives, top_words, model=MODEL, max_title_chars=None,
-    timeout=None, max_retries=None,
+    df, representatives, top_words, model=None, max_title_chars=None,
+    timeout=None, max_retries=None, *, provider="claude", base_url=None,
 ):
-    """Claudeにクラスタ名を作らせる。失敗したら頻出語による名前を返す。
+    """指定したAPIにクラスタ名を作らせる。失敗したら頻出語による名前を返す。
 
-    APIキーは環境変数 ANTHROPIC_API_KEY から読む。
+    provider は claude（既定）か openai。base_url は OpenAI 互換の接続先。
 
     max_title_chars は指示文に入れる見出しの長さの上限（文字数）。1未満、または
     TITLE_MAX_CHARS を超えると ValueError。上限を超えた見出しは切らずに返す。
@@ -174,84 +300,29 @@ def generate_cluster_names(
     check_client_options(timeout, max_retries)
     fallback = fallback_names(top_words)
 
-    try:
-        import anthropic
-    except ImportError:
-        return _fall_back(
-            fallback, "anthropic パッケージが無い",
-            "anthropic パッケージが無いので、頻出語からクラスタ名を作ります",
-        )
-
     # 指定のある項目だけ渡す。SDKは timeout=None をタイムアウトなしとして扱う
     client_options = {}
     if timeout is not None:
         client_options["timeout"] = timeout
     if max_retries is not None:
         client_options["max_retries"] = max_retries
-    client = anthropic.Anthropic(**client_options)
-
+    check_provider(provider, base_url)
+    system = build_system_prompt(max_title_chars)
+    prompt = build_prompt(df, representatives, top_words)
+    model = model or DEFAULT_MODELS[provider]
     try:
-        response = client.messages.parse(
-            model=model,
-            max_tokens=16000,
-            system=build_system_prompt(max_title_chars),
-            messages=[{"role": "user", "content": build_prompt(df, representatives, top_words)}],
-            output_format=ClusterTitles,
-        )
-    except anthropic.AuthenticationError:
-        return _fall_back(
-            fallback, "APIキーが拒否された",
-            "APIキーが拒否されたので、頻出語からクラスタ名を作ります",
-        )
-    except TypeError as error:
-        # 認証情報が1つも見つからないとき、SDKは AuthenticationError ではなく
-        # TypeError を投げる。それ以外の TypeError は投げ直す
-        if "authentication" not in str(error).lower():
-            raise
-        return _fall_back(
-            fallback, "APIキーが見つからない",
-            "APIキーが見つからないので、頻出語からクラスタ名を作ります"
-            "（.env か環境変数 ANTHROPIC_API_KEY を設定すると生成AIが命名します）",
-        )
-    except anthropic.RateLimitError:
-        return _fall_back(
-            fallback, "APIのレート制限に達した",
-            "APIのレート制限に達したので、頻出語からクラスタ名を作ります",
-        )
-    except anthropic.APIStatusError as error:
-        return _fall_back(
-            fallback, f"APIがエラーを返した（{error.status_code}）",
-            f"APIがエラーを返したので、頻出語からクラスタ名を作ります（{error.status_code}）",
-            f"  {error.message}",
-        )
-    except anthropic.APITimeoutError:
-        return _fall_back(
-            fallback, "APIへの接続がタイムアウトした",
-            "APIへの接続がタイムアウトしたので、頻出語からクラスタ名を作ります",
-            f"  接続先: {client.base_url}",
-        )
-    except anthropic.APIConnectionError as error:
-        # 原因（DNS・TLS・接続拒否など）と接続先を出す
-        messages = [
-            "APIに接続できないので、頻出語からクラスタ名を作ります",
-            f"  接続先: {client.base_url}",
-            f"  原因: {error.__cause__ or error}",
-        ]
-        if str(client.base_url).rstrip("/") != DEFAULT_BASE_URL:
-            messages.append(
-                f"  接続先が {DEFAULT_BASE_URL} ではありません。"
-                "環境変数 ANTHROPIC_BASE_URL を確認してください"
-            )
-        return _fall_back(fallback, "APIに接続できない", *messages)
-
-    if response.stop_reason == "refusal":
-        return _fall_back(
-            fallback, "APIが応答を拒否した",
-            "APIが応答を拒否したので、頻出語からクラスタ名を作ります",
-        )
+        if provider == "openai":
+            parsed = _call_openai(system, prompt, model, client_options, base_url)
+        else:
+            parsed = _call_claude(system, prompt, model, client_options)
+    except NamingUnavailable as error:
+        reason, *messages = error.args
+        for message in messages or [f"{reason}。頻出語からクラスタ名を作ります"]:
+            logger.warning(message)
+        return fallback, reason
 
     names = dict(fallback)
-    for item in response.parsed_output.titles:
+    for item in parsed.titles:
         title = one_line(item.title)[:TITLE_MAX_CHARS]
         # 存在しないクラスタIDが返ってきても無視する
         if item.cluster_id in names and title:

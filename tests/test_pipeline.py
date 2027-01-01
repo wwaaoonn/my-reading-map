@@ -99,7 +99,7 @@ def ai_calls(monkeypatch):
 
     def fake(
         df, representatives, top_words, model=None, max_title_chars=None,
-        timeout=None, max_retries=None,
+        timeout=None, max_retries=None, provider="claude", base_url=None,
     ):
         calls.append({"model": model})
         raise AssertionError("generate_cluster_names が呼ばれた")
@@ -120,9 +120,11 @@ def ai_succeeds(monkeypatch):
 
     def fake(
         df, representatives, top_words, model=None, max_title_chars=None,
-        timeout=None, max_retries=None,
+        timeout=None, max_retries=None, provider="claude", base_url=None,
     ):
         record["names"] = fake_names(top_words)
+        record["provider"] = provider
+        record["base_url"] = base_url
         record["models"].append(model)
         record["max_title_chars"].append(max_title_chars)
         record["timeout"].append(timeout)
@@ -140,7 +142,7 @@ def ai_fails(monkeypatch):
 
     def fake(
         df, representatives, top_words, model=None, max_title_chars=None,
-        timeout=None, max_retries=None,
+        timeout=None, max_retries=None, provider="claude", base_url=None,
     ):
         record["names"] = {
             cluster_id: "・".join(words[:3]) or f"クラスタ{cluster_id}"
@@ -304,6 +306,22 @@ class TestBuildReadingMapNaming:
         assert result.naming == "ai"
         assert result.naming_fallback_reason is None
         assert {c.cluster_id: c.name for c in result.clusters} == ai_succeeds["names"]
+
+    def test_compatible_endpoint(self, df, embeddings, ai_succeeds):
+        url = "https://example.test/v1"
+        options = MapOptions(k=3, provider="openai", base_url=url, model="my-model")
+        build_reading_map(df, embeddings, options)
+        assert ai_succeeds["provider"] == "openai"
+        assert ai_succeeds["base_url"] == url
+        assert ai_succeeds["models"] == ["my-model"]
+
+    def test_provider_defaults(self):
+        assert MapOptions().model == "claude-opus-5"
+        assert MapOptions(provider="openai").model == "gpt-5.4-mini"
+        with pytest.raises(ValueError):
+            MapOptions(provider="unknown")
+        with pytest.raises(ValueError):
+            MapOptions(base_url="https://example.test/v1")
 
     def test_passes_model_to_ai(self, df, embeddings, ai_succeeds):
         """options.model を生成AIの命名に渡す。"""

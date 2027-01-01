@@ -29,7 +29,7 @@ python main.py data/sample_reading_log_1.csv
 python main.py ~/Documents/読書記録.csv
 ```
 
-クラスタ名の生成にはClaude APIを使います。APIキーを設定しておくと生成AIが命名し、
+クラスタ名の生成には既定でClaude APIを使います。APIキーを設定しておくと生成AIが命名し、
 無ければ頻出語をつないだ名前に自動で代替します。`--no-ai-names` を付けるとAPIを呼ばず、
 処理はすべて手元で完結します。
 
@@ -41,11 +41,27 @@ cp .env.example .env     # ANTHROPIC_API_KEY=sk-ant-... を記入する
 
 環境変数 `ANTHROPIC_API_KEY` でも動きます。両方ある場合は環境変数が優先されます。
 
-APIに繋がるかどうかだけを先に確かめられます。接続先と失敗の原因を表示します。
+Claude APIに繋がるかどうかだけを先に確かめられます。接続先と失敗の原因を表示します。
 
 ```bash
 python -m reading_map.name_clusters
 ```
+
+### OpenAI API でクラスタ名を付ける場合
+
+追加で `pip install openai` を実行し（確認した版は 3.77.0）、環境変数か
+`.env` に `OPENAI_API_KEY` を設定します。Claude のキーは不要です。
+
+```bash
+python main.py data/sample_reading_log_1.csv --provider openai
+```
+
+OpenAI 互換のサーバーには、公式用のキーと分けて `OPENAI_COMPATIBLE_API_KEY` を
+設定し、`--base-url` と `--model` を指定します。たとえばローカルで動かす場合は
+`--provider openai --base-url http://localhost:1234/v1 --model モデル名` です。
+接続先には書名や説明文が送られます。信頼できるサーバーに限ってください。
+Chat Completions の構造化出力（JSON Schema）が必要です。SDKやキーが無い場合、
+接続や応答の解析に失敗した場合は、別のAPIを呼ばず頻出語から名前を作ります。
 
 ### オプション
 
@@ -56,7 +72,9 @@ python -m reading_map.name_clusters
 | `--k N` | 自動 | クラスタ数を指定する（2以上・冊数-1以下）。省略時はデータから決める |
 | `--out DIR` | `outputs` | 出力先ディレクトリ |
 | `--no-ai-names` | | 生成AIを使わず、頻出語からクラスタ名を作る（説明文を外部に送らない） |
-| `--model` | `claude-opus-5` | 命名に使うモデル |
+| `--provider` | `claude` | 命名のAPI（`claude` または `openai`） |
+| `--model` | `claude-opus-5` / `gpt-5.4-mini` | 命名に使うモデル。APIごとに既定値が異なる |
+| `--base-url` | 指定なし | OpenAI 互換の接続先。ローカル以外は HTTPS |
 | `--perplexity N` | 自動 | t-SNEのperplexity。省略すると冊数から決める |
 | `--embed-model` | MiniLM | 文埋め込みモデルを差し替える |
 | `--force-embed` | | キャッシュを無視してベクトル化をやり直す |
@@ -128,7 +146,7 @@ result.to_dict()
   なります。
   `check_reading_log(df)` は冊数と説明文だけを確かめます（`df` は `load_reading_log` で
   読んだもの）。
-- 生成AIの命名は環境変数 `ANTHROPIC_API_KEY` を使います。`.env` の読み込みは CLI
+- 命名用のキーは上記の接続先に対応する環境変数から読みます。`.env` の読み込みは CLI
   （`main.py` と `python -m reading_map.name_clusters`）だけが行います。
 - ログは `logging` のロガー `reading_map` に出ます。
 - `MapResult.to_dict()` はJSONにできる dict を返します。nan は `None` になります。
@@ -140,7 +158,9 @@ result.to_dict()
 | `k` | `None` | クラスタ数（2以上・冊数-1以下）。`None` ならデータから決める |
 | `perplexity` | `None` | t-SNEのperplexity。`None` なら冊数から決める |
 | `ai_names` | `True` | `False` なら生成AIを呼ばず、頻出語からクラスタ名を作る |
-| `model` | `"claude-opus-5"` | 命名に使うモデル |
+| `provider` | `"claude"` | 命名のAPI（`"claude"` または `"openai"`） |
+| `model` | APIごとの既定値 | 命名に使うモデル |
+| `base_url` | `None` | OpenAI 互換の接続先 |
 | `max_title_chars` | `None` | 生成AIに指示する見出しの長さの上限（文字数。1以上・40以下）。`None` なら「8〜20文字程度」と指示する |
 | `timeout` | `None` | 生成AIの呼び出し1回あたりのタイムアウト（秒。0より大きい値）。`None` ならSDKの既定 |
 | `max_retries` | `None` | 生成AIの呼び出しの再試行の回数（0以上）。`None` ならSDKの既定 |
@@ -171,7 +191,7 @@ result.to_dict()
 │   ├── embed.py             CSVの読み込み、説明文のベクトル化とキャッシュ、類似ペアの抽出
 │   ├── cluster.py           クラスタ数の決定、KMeans、クラスタ数の検討グラフの描画
 │   ├── label.py             頻出語の抽出（Janome + TF-IDF）
-│   ├── name_clusters.py     クラスタ名の生成（Claude API）とAPIの接続確認
+│   ├── name_clusters.py     クラスタ名の生成（Claude、OpenAI）とClaudeの接続確認
 │   ├── visualize.py         t-SNE、代表本の選定、各種マップの描画
 │   └── plot_style.py        日本語フォントの設定
 ├── data/
@@ -196,7 +216,7 @@ result.to_dict()
 | 2. ベクトル化 | `reading_map/embed.py` | Sentence-BERTで384次元に変換し、L2正規化する | 説明文の内容どうしを数値で比べられるようにする |
 | 3. クラスタ数の決定 | `reading_map/cluster.py` | エルボー法（inertia）、冊数から決まる上限、クラスタの最低冊数 | 冊数に合ったまとまりの数を決める |
 | 4. クラスタリング | `reading_map/cluster.py` | KMeans（384次元空間、乱数固定） | 内容が近い本を同じグループにする |
-| 5. クラスタ名の生成 | `reading_map/label.py`／`reading_map/name_clusters.py` | Janome＋TF-IDFで頻出語、Claude APIで命名 | 図に載せる見出しを作る |
+| 5. クラスタ名の生成 | `reading_map/label.py`／`reading_map/name_clusters.py` | Janome＋TF-IDFで頻出語、Claude または OpenAI で命名 | 図に載せる見出しを作る |
 | 6. 2次元化と描画 | `reading_map/visualize.py`／`reading_map/plot_style.py` | t-SNE（コサイン）、matplotlib、adjustText | 地図として1枚の画像にする |
 
 ステップ1・2は `main.py` が呼び出します。ステップ3〜5とステップ6のt-SNEは
@@ -245,8 +265,8 @@ result.to_dict()
   作った名前に上限はかかりません。
 
 - **タイムアウトと再試行**　`MapOptions(timeout=30, max_retries=0)` のように指定すると、
-  その値で Anthropic のクライアントを作ります。`timeout` は呼び出し1回ごとにかかり、
-  再試行のたびに数え直します。指定しない項目は Anthropic のSDKの既定になります
+  その値で選択したAPIのクライアントを作ります。`timeout` は呼び出し1回ごとにかかり、
+  再試行のたびに数え直します。指定しない項目は選択したSDKの既定になります
   （anthropic 1.7.0 では、タイムアウトは600秒（接続は5秒）、再試行は2回）。
   タイムアウトしたまま再試行を使い切ると、頻出語から名前を作り、
   `naming_fallback_reason` は `"APIへの接続がタイムアウトした"` になります。
